@@ -1,0 +1,1 @@
+# Mini-predajna-aplikacia
