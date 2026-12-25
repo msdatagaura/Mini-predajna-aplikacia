@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="sk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Predajný dashboard</title>
+<meta name="claude:search" content="Dashboard predaja z CSV exportu (napríklad z DBeaveru). Zobrazuje KPI tržby, náklady, zisk, maržu a obrátkovosť, preklik z kategórie na produkt a mesiace a rebríčky najziskovejších a najmenej ziskových produktov.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#f3f6f4;--card:#fff;--ink:#16261f;--mut:#5b6d64;--line:#d5ded9;--g:#1f7a52;--r:#b23a48;--b:#9bb8aa;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101915;--card:#18241f;--ink:#e6efe9;--mut:#9db0a5;--line:#2c3d35;--g:#55c48e;--r:#ef8490;--b:#46685a}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101915;--card:#18241f;--ink:#e6efe9;--mut:#9db0a5;--line:#2c3d35;--g:#55c48e;--r:#ef8490;--b:#46685a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;padding:20px}
+main{max-width:1100px;margin:auto}h1{margin:0 0 4px;font-size:28px}h2{font-size:17px;margin:0 0 10px}
+p{color:var(--mut);margin:4px 0}section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-top:14px;overflow-x:auto}
+select,button,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button{cursor:pointer}.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}label{display:grid;font-size:13px;color:var(--mut)}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.kpi section b{display:block;font-size:23px;font-variant-numeric:tabular-nums}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}td:first-child,th:first-child{text-align:left}th{cursor:pointer;color:var(--mut)}
+.link{border:0;background:none;padding:0;color:var(--g);text-decoration:underline}.neg{color:var(--r)}
+.chart{display:flex;gap:6px;height:180px;align-items:end;min-width:420px}.m{flex:1;text-align:center;font-size:11px;color:var(--mut)}.bars{height:145px;display:flex;align-items:end;gap:2px;justify-content:center}.bars i{width:40%;background:var(--b)}.bars i+i{background:var(--g)}
+pre{overflow-x:auto;font-size:13px}label:has([data-k=datum]){display:none}
+</style></head><body><main>
+<h1>Predajný dashboard</h1>
+<p id="src"></p>
+<section>
+<div class="row"><label>CSV z DBeaveru<input type="file" id="file" accept=".csv,.txt"></label>
+<label>Rok<select id="year"></select></label>
+<label>Mesiac<select id="mon"><option value="">Všetky</option><option value="01">Január</option><option value="02">Február</option><option value="03">Marec</option><option value="04">Apríl</option><option value="05">Máj</option><option value="06">Jún</option><option value="07">Júl</option><option value="08">August</option><option value="09">September</option><option value="10">Október</option><option value="11">November</option><option value="12">December</option></select></label>
+<button id="del" type="button">Vymazať súbor</button>
+<label>Mena<select id="cur"><option>€</option><option>Kč</option></select></label></div>
+<div class="row" id="map" style="margin-top:10px"></div>
+<details><summary>Ako dostať dáta z DBeaveru</summary>
+<p>1. Spusti tento SQL dotaz (názvy tabuliek a stĺpcov uprav podľa svojej databázy). 2. Klikni pravým na výsledok → Export data → CSV. 3. Nahraj súbor hore.</p>
+<pre>SELECT o.datum, p.kategoria, p.nazov AS produkt,
+       o.mnozstvo,
+       o.mnozstvo * o.predajna_cena AS trzby,
+       o.mnozstvo * p.nakupna_cena  AS naklady,
+       p.stav_skladu * p.nakupna_cena AS zasoba
+FROM objednavky o
+JOIN produkty p ON p.id = o.produkt_id;</pre></details>
+</section>
+<div class="kpi" id="kpi"></div>
+<section><h2 id="crumb"></h2><div id="tbl"></div></section>
+<section><h2>Vývoj po mesiacoch: tržby (svetlé) a zisk (tmavé)</h2><div id="chart"></div></section>
+<div class="two"><section><h2>10 najziskovejších produktov</h2><div id="top"></div></section><section><h2>10 najmenej ziskových produktov</h2><div id="low"></div></section></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const F={datum:['datum','date'],kategoria:['kateg','categ'],produkt:['produkt','product','nazov','name'],mnozstvo:['mnozstvo','qty','quant','pocet'],trzby:['trzb','revenue','sales','obrat'],naklady:['naklad','cost'],zasoba:['zasob','stock','invent']};
+let raw=[],data=[],cols=[],path=[],sort={k:'z',d:-1};
+const norm=s=>String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+const num=v=>{let s=String(v??'').replace(/[^\d,.\-]/g,'');if(s.lastIndexOf(',')>s.lastIndexOf('.'))s=s.replace(/\./g,'').replace(',','.');else s=s.replace(/,/g,'');return parseFloat(s)||0};
+const month=v=>{v=String(v??'');let m=v.match(/^(\d{4})-(\d\d)/);if(m)return m[1]+'-'+m[2];m=v.match(/^\d{1,2}[./](\d{1,2})[./](\d{4})/);return m?m[2]+'-'+m[1].padStart(2,'0'):'?'};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const money=n=>Math.round(n).toLocaleString('sk-SK')+' '+$('cur').value;
+const pct=n=>(n*100).toFixed(1).replace('.',',')+' %';
+function load(rows,name,demo){
+ raw=rows;cols=Object.keys(rows[0]||{});
+ $('src').textContent=demo?'Zobrazujú sa vymyslené ukážkové dáta. Nahraj svoj CSV súbor.':name+': '+rows.length+' riadkov';
+ $('map').innerHTML=Object.keys(F).map(k=>{const g=cols.find(c=>F[k].some(a=>norm(c).includes(a)))||'';return `<label>${k}<select data-k="${k}"><option value="">(chýba)</option>${cols.map(c=>`<option ${c===g?'selected':''}>${esc(c)}</option>`).join('')}</select></label>`}).join('');
+ build();
+}
+function build(){
+ const m={};document.querySelectorAll('[data-k]').forEach(s=>m[s.dataset.k]=s.value);
+ const miss=['produkt','trzby','naklady'].filter(k=>!m[k]);
+ data=miss.length?[]:raw.map(r=>({c:r[m.kategoria]||'Bez kategórie',p:r[m.produkt]||'?',m:month(r[m.datum]),q:num(r[m.mnozstvo]),t:num(r[m.trzby]),n:num(r[m.naklady]),s:m.zasoba?num(r[m.zasoba]):null}));
+ if(miss.length)$('src').textContent='Priraď stĺpce: '+miss.join(', ');
+ const y=[...new Set(data.map(d=>d.m.slice(0,4)))].sort();
+ $('year').innerHTML='<option value="">Všetky</option>'+y.map(v=>`<option>${esc(v)}</option>`).join('');
+ path=[];draw();
+}
+function group(rows,key){
+ const g=new Map();
+ rows.forEach(d=>{const k=d[key];let o=g.get(k);if(!o)g.set(k,o={k,t:0,n:0,q:0,st:new Map()});o.t+=d.t;o.n+=d.n;o.q+=d.q;if(d.s!==null){const a=o.st.get(d.p)||[0,0];a[0]+=d.s;a[1]++;o.st.set(d.p,a)}});
+ return[...g.values()].map(o=>{o.z=o.t-o.n;o.mr=o.t?o.z/o.t:0;const s=[...o.st.values()].reduce((x,a)=>x+a[0]/a[1],0);o.ob=s?o.n/s:null;return o});
+}
+const COL=[['k','Názov'],['q','Množstvo'],['t','Tržby'],['n','Náklady'],['z','Zisk'],['mr','Marža'],['ob','Obrátkovosť']];
+const cell=(o,k)=>k==='k'?esc(o.k):k==='q'?o.q.toLocaleString('sk-SK'):k==='mr'?pct(o.mr):k==='ob'?(o.ob===null?'–':o.ob.toFixed(2).replace('.',',')+'×'):money(o[k]);
+function draw(){
+ const yr=$('year').value,mn=$('mon').value,all=data.filter(d=>(!yr||d.m.startsWith(yr))&&(!mn||d.m.slice(5)===mn));
+ const rows=all.filter(d=>(path[0]===undefined||d.c===path[0])&&(path[1]===undefined||d.p===path[1]));
+ const s=group(rows.map(d=>({...d,a:1})),'a')[0]||{t:0,n:0,z:0,q:0,mr:0,ob:null};
+ $('kpi').innerHTML=[['Tržby',money(s.t)],['Náklady',money(s.n)],['Zisk (hrubý)',money(s.z)],['Marža',pct(s.mr)],['Predané kusy',s.q.toLocaleString('sk-SK')],['Priemerná cena za kus',s.q?money(s.t/s.q):'–'],['Obrátkovosť zásob',cell(s,'ob')]].map(x=>`<section>${x[0]}<b>${x[1]}</b></section>`).join('');
+ const key=['c','p','m'][path.length];
+ $('crumb').innerHTML=['Všetky kategórie',...path].map((v,i)=>i<path.length?`<button class="link" data-up="${i}">${esc(v)}</button>`:esc(v)).join(' / ');
+ const g=group(rows,key).sort((a,b)=>{const x=a[sort.k],y=b[sort.k];return(typeof x==='string'?x.localeCompare(y):(x??-1e18)-(y??-1e18))*sort.d});
+ $('tbl').innerHTML=table(g,COL,path.length<2);
+ const mo=group(rows,'m').sort((a,b)=>a.k.localeCompare(b.k)),max=Math.max(1,...mo.map(o=>o.t));
+ $('chart').innerHTML='<div class="chart">'+mo.map(o=>`<div class="m" title="${esc(o.k)}: tržby ${money(o.t)}, zisk ${money(o.z)}"><div class="bars"><i style="height:${Math.max(0,o.t/max*100)}%"></i><i style="height:${Math.max(0,o.z/max*100)}%"></i></div>${esc(o.k.slice(5)+'/'+o.k.slice(2,4))}</div>`).join('')+'</div>';
+ const pr=group(all.filter(d=>path[0]===undefined||d.c===path[0]),'p').sort((a,b)=>b.z-a.z),c=[COL[0],COL[4],COL[5]];
+ $('top').innerHTML=table(pr.slice(0,10),c);$('low').innerHTML=table(pr.slice(-10).reverse(),c);
+}
+function table(g,c,drill){return'<table><tr>'+c.map(x=>`<th data-s="${x[0]}">${x[1]}</th>`).join('')+'</tr>'+g.map(o=>'<tr>'+c.map(x=>`<td class="${(x[0]==='z'||x[0]==='mr')&&o.z<0?'neg':''}">${x[0]==='k'&&drill?`<button class="link" data-d="${esc(o.k)}">${esc(o.k)}</button>`:cell(o,x[0])}</td>`).join('')+'</tr>').join('')+'</table>'}
+document.addEventListener('click',e=>{const t=e.target.dataset;if(t.d!==undefined){path.push(t.d);draw()}else if(t.up!==undefined){path.length=+t.up;draw()}else if(t.s){sort={k:t.s,d:sort.k===t.s?-sort.d:-1};draw()}});
+$('map').onchange=build;$('year').onchange=$('mon').onchange=$('cur').onchange=()=>{path.length=Math.min(path.length,2);draw()};
+$('del').onclick=()=>{$('file').value='';$('mon').value='';load([],'',false);$('src').textContent='Súbor je vymazaný. Nahraj nový CSV súbor.'};
+$('file').onchange=e=>{const f=e.target.files[0];if(f)Papa.parse(f,{header:true,skipEmptyLines:true,complete:r=>load(r.data,f.name)})};
+const demo=[],P=[['Rezané kvety','Ruža',2.5,1.4],['Rezané kvety','Tulipán',1.2,.6],['Rezané kvety','Gerbera',1.8,1.3],['Črepníkové','Orchidea',14,9],['Črepníkové','Fikus',11,6],['Črepníkové','Kaktus',4,1.5],['Doplnky','Váza',9,7],['Doplnky','Stuha',1,.3],['Doplnky','Substrát',5,5.4]];
+for(let i=0;i<24;i++)P.forEach((p,j)=>{const q=20+(i*7+j*13)%60;demo.push({datum:`${2025+(i/12|0)}-${String(i%12+1).padStart(2,'0')}-01`,kategoria:p[0],produkt:p[1],mnozstvo:q,trzby:(q*p[2]).toFixed(2),naklady:(q*p[3]).toFixed(2),zasoba:(40*p[3]).toFixed(2)})});
+load(demo,'',true);
+</script></body></html>
